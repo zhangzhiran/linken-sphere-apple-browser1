@@ -1,0 +1,266 @@
+name: Build macOS Distribution Package
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]  # 支持版本标签触发
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:  # 允许手动触发
+    inputs:
+      create_release:
+        description: '创建GitHub Release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Set up Python 3.10
+      uses: actions/setup-python@v4
+      with:
+        python-version: '3.10'
+
+    - name: Install system dependencies (macOS)
+      run: |
+        # 确保有必要的系统工具
+        xcode-select --install || true
+        echo "✅ Xcode命令行工具检查完成"
+
+    - name: Install Python dependencies
+      run: |
+        python -m pip install --upgrade pip
+        # 安装基础依赖
+        pip install pyinstaller requests asyncio pathlib
+        # 如果有requirements.txt则安装
+        if [ -f requirements.txt ]; then
+          pip install -r requirements.txt
+        fi
+        # 安装可选依赖
+        pip install playwright pillow || true
+
+    - name: Install Playwright browsers (optional)
+      run: |
+        playwright install chromium || echo "⚠️ Playwright安装失败，继续构建"
+
+    - name: Create application icons
+      run: |
+        # 创建图标文件
+        if [ -f simple_icon_creator.py ]; then
+          python simple_icon_creator.py
+        fi
+
+        # 如果有PNG图标，创建ICNS
+        if [ -f app_icon.png ] && [ ! -f app_icon.icns ]; then
+          sips -s format icns app_icon.png --out app_icon.icns
+          echo "✅ 从PNG创建ICNS图标"
+        fi
+
+    - name: Run compatibility tests (optional)
+      run: |
+        if [ -f test_cross_platform_compatibility.py ]; then
+          python test_cross_platform_compatibility.py || echo "⚠️ 兼容性测试失败，继续构建"
+        fi
+
+    - name: Build macOS distribution package
+      run: |
+        echo "🍎 开始构建macOS分发包..."
+
+        # 使用分发构建脚本
+        if [ -f create_macos_distribution.py ]; then
+          python create_macos_distribution.py
+        else
+          # 使用标准构建脚本
+          python build_cross_platform.py macos
+        fi
+
+        echo "📋 构建输出:"
+        ls -la dist/ || true
+        ls -la macOS_Distribution/ || true
+
+    - name: Create DMG installer (macOS native)
+      run: |
+        echo "💿 创建DMG安装包..."
+
+        # 检查是否有应用包
+        if [ -d "macOS_Distribution" ]; then
+          # 使用分发目录创建DMG
+          hdiutil create -volname "LinkenSphere Apple Browser" \
+            -srcfolder macOS_Distribution \
+            -ov -format UDZO \
+            LinkenSphereAppleBrowser-macOS.dmg
+        elif [ -d "dist/LinkenSphereAppleBrowser.app" ]; then
+          # 使用应用包创建DMG
+          hdiutil create -volname "LinkenSphere Apple Browser" \
+            -srcfolder dist/LinkenSphereAppleBrowser.app \
+            -ov -format UDZO \
+            LinkenSphereAppleBrowser-macOS.dmg
+        elif [ -f "dist/LinkenSphereAppleBrowser" ]; then
+          # 创建包含可执行文件的DMG
+          mkdir -p dmg_temp
+          cp dist/LinkenSphereAppleBrowser dmg_temp/
+          cp dist/*.icns dmg_temp/ 2>/dev/null || true
+          cp dist/*.txt dmg_temp/ 2>/dev/null || true
+
+          hdiutil create -volname "LinkenSphere Apple Browser" \
+            -srcfolder dmg_temp \
+            -ov -format UDZO \
+            LinkenSphereAppleBrowser-macOS.dmg
+
+          rm -rf dmg_temp
+        fi
+
+        # 检查DMG是否创建成功
+        if [ -f LinkenSphereAppleBrowser-macOS.dmg ]; then
+          echo "✅ DMG创建成功"
+          ls -lh LinkenSphereAppleBrowser-macOS.dmg
+        else
+          echo "⚠️ DMG创建失败"
+        fi
+
+    - name: Create distribution ZIP
+      run: |
+        echo "📦 创建分发ZIP包..."
+
+        if [ -d "macOS_Distribution" ]; then
+          # 压缩分发目录
+          zip -r LinkenSphereAppleBrowser-macOS-Distribution.zip macOS_Distribution/
+          echo "✅ 分发ZIP创建成功"
+        else
+          # 创建简单的ZIP包
+          mkdir -p distribution_temp
+
+          # 复制主要文件
+          if [ -f "dist/LinkenSphereAppleBrowser" ]; then
+            cp dist/LinkenSphereAppleBrowser distribution_temp/
+          fi
+          if [ -d "dist/LinkenSphereAppleBrowser.app" ]; then
+            cp -R dist/LinkenSphereAppleBrowser.app distribution_temp/
+          fi
+
+          # 复制其他文件
+          cp dist/*.icns distribution_temp/ 2>/dev/null || true
+          cp dist/*.png distribution_temp/ 2>/dev/null || true
+          cp dist/*.txt distribution_temp/ 2>/dev/null || true
+          cp *.json distribution_temp/ 2>/dev/null || true
+
+          # 创建简单的安装说明
+          cat > distribution_temp/README.txt << 'EOF'
+# LinkenSphere Apple Browser - macOS版本
+
+## 安装方法:
+1. 将 LinkenSphereAppleBrowser.app 拖拽到 Applications 文件夹
+2. 从 Launchpad 或 Applications 文件夹启动
+
+## 如果遇到安全提示:
+右键点击应用 -> 选择"打开" -> 点击"打开"
+
+## 系统要求:
+- macOS 10.14 或更高版本
+- 支持 Intel 和 Apple Silicon 处理器
+EOF
+
+          zip -r LinkenSphereAppleBrowser-macOS-Distribution.zip distribution_temp/
+          rm -rf distribution_temp
+          echo "✅ 简单分发ZIP创建成功"
+        fi
+
+        ls -lh *macOS*.zip 2>/dev/null || true
+
+    - name: List all build outputs
+      run: |
+        echo "📋 所有构建输出:"
+        echo "=== dist/ 目录 ==="
+        ls -la dist/ 2>/dev/null || echo "dist/ 目录不存在"
+
+        echo "=== macOS_Distribution/ 目录 ==="
+        ls -la macOS_Distribution/ 2>/dev/null || echo "macOS_Distribution/ 目录不存在"
+
+        echo "=== 根目录的分发文件 ==="
+        ls -lh *.dmg *.zip 2>/dev/null || echo "没有找到DMG或ZIP文件"
+
+    - name: Upload macOS Application Bundle
+      uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: LinkenSphereAppleBrowser-macOS-App
+        path: |
+          dist/LinkenSphereAppleBrowser.app/
+          dist/LinkenSphereAppleBrowser
+          dist/*.icns
+          dist/*.png
+          dist/*.txt
+        retention-days: 30
+
+    - name: Upload macOS Distribution Package
+      uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: LinkenSphereAppleBrowser-macOS-Distribution
+        path: |
+          macOS_Distribution/
+          LinkenSphereAppleBrowser-macOS-Distribution.zip
+        retention-days: 30
+
+    - name: Upload macOS DMG Installer
+      uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: LinkenSphereAppleBrowser-macOS-DMG
+        path: |
+          LinkenSphereAppleBrowser-macOS.dmg
+        retention-days: 30
+
+    - name: Create GitHub Release (if requested or tagged)
+      if: github.event.inputs.create_release == 'true' || startsWith(github.ref, 'refs/tags/')
+      uses: softprops/action-gh-release@v1
+      with:
+        tag_name: ${{ github.ref_name || format('v{0}', github.run_number) }}
+        name: LinkenSphere Apple Browser ${{ github.ref_name || format('v{0}', github.run_number) }} - macOS
+        body: |
+          # LinkenSphere Apple Browser - macOS版本
+
+          ## 📦 下载说明
+          - **DMG安装包**: `LinkenSphereAppleBrowser-macOS.dmg` - 推荐，双击安装
+          - **分发包**: `LinkenSphereAppleBrowser-macOS-Distribution.zip` - 包含安装脚本
+
+          ## 🍎 系统要求
+          - macOS 10.14 或更高版本
+          - 支持 Intel 和 Apple Silicon 处理器
+
+          ## 🚀 安装方法
+
+          ### 方法1: 使用DMG安装包 (推荐)
+          1. 下载 `LinkenSphereAppleBrowser-macOS.dmg`
+          2. 双击DMG文件挂载
+          3. 将应用拖拽到Applications文件夹
+          4. 从Launchpad启动
+
+          ### 方法2: 使用分发包
+          1. 下载 `LinkenSphereAppleBrowser-macOS-Distribution.zip`
+          2. 解压ZIP文件
+          3. 双击 `install.sh` 脚本自动安装
+
+          ## 🔧 故障排除
+          如果遇到"无法打开，因为它来自身份不明的开发者"错误：
+          - 右键点击应用 → 选择"打开" → 点击"打开"
+
+          构建时间: ${{ github.event.head_commit.timestamp }}
+          提交: ${{ github.sha }}
+        files: |
+          LinkenSphereAppleBrowser-macOS.dmg
+          LinkenSphereAppleBrowser-macOS-Distribution.zip
+        draft: false
+        prerelease: ${{ !startsWith(github.ref, 'refs/tags/') }}
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
